@@ -443,7 +443,9 @@
     const auth = getAuth(app);
     const db = getFirestore(app);
 
-    const geminiApiKey = "AQ.Ab8RN6JL8NoDrQQTeiAv_4iTrJqRAMuZeSFoj6AQPWd1NXnfPw";
+    const groqApiKey = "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";
+    const GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
+    const GROQ_MODELS_ENDPOINT = "https://api.groq.com/openai/v1/models";
     const TTS_ENDPOINT = window.location.port === '5000' ? '/tts' : 'http://127.0.0.1:5000/tts';
 
     let conversationHistory = [];
@@ -454,6 +456,7 @@
     let attachedImageMime = null;
     let cachedSessions = [];
     let activeMenuSessId = null;
+    let cachedGroqModels = null;
 
     const isMobileView = () => window.innerWidth <= 768;
 
@@ -640,7 +643,7 @@
       conversationHistory.push({ role: 'model', id: aiTempId, isThinking: true, isSimple });
       renderMessages();
 
-      const reply = await fetchGemini();
+      const reply = await fetchGroq();
       
       const idx = conversationHistory.findIndex(m => m.id === aiTempId);
       if(idx > -1) {
@@ -652,20 +655,71 @@
       }
     }
 
-    async function callGeminiModels(payload) {
-      const models = ["gemini-3.5-flash-lite", "gemini-3-flash-preview"];
-      let lastError = "Unknown error";
-
-      for (const model of models) {
+    // Auto-detect available models from Groq account
+    async function getAvailableGroqModels(needVision = false) {
+      if (!cachedGroqModels) {
         try {
-          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(payload)
+          const res = await fetch(GROQ_MODELS_ENDPOINT, {
+            headers: { 'Authorization': `Bearer ${groqApiKey}` }
           });
           const data = await res.json();
-          if (res.ok && data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
-            return { ok: true, text: data.candidates[0].content.parts[0].text };
+          if (res.ok && Array.isArray(data.data)) {
+            cachedGroqModels = data.data
+              .map(m => m.id)
+              .filter(id => !/whisper|tts|guard|embed|moderation|playai|orpheus|allam|safeguard/i.test(id));
+          }
+        } catch (e) {}
+      }
+
+      const all = (cachedGroqModels && cachedGroqModels.length > 0)
+        ? cachedGroqModels
+        : ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.3-70b-versatile", "qwen/qwen3-32b"];
+
+      if (needVision) {
+        const vision = all.filter(id => /vision|llama-4|scout|maverick/i.test(id));
+        return vision.length > 0 ? [...vision, ...all.filter(id => !vision.includes(id))] : all;
+      }
+
+      const preferredOrder = [
+        /llama-4-maverick/i,
+        /llama-4-scout/i,
+        /llama-3\.3-70b/i,
+        /qwen/i,
+        /llama-3/i,
+        /deepseek/i,
+        /gemma/i,
+        /mixtral/i
+      ];
+
+      return [...all].sort((a, b) => {
+        const idxA = preferredOrder.findIndex(rx => rx.test(a));
+        const idxB = preferredOrder.findIndex(rx => rx.test(b));
+        return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
+      });
+    }
+
+    async function callGroqAPI(messages, needVision = false) {
+      const modelList = await getAvailableGroqModels(needVision);
+      let lastError = "No available models found";
+
+      for (const model of modelList.slice(0, 5)) {
+        try {
+          const res = await fetch(GROQ_ENDPOINT, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${groqApiKey}`
+            },
+            body: JSON.stringify({
+              model,
+              messages,
+              temperature: 0.7,
+              max_tokens: 2048
+            })
+          });
+          const data = await res.json();
+          if (res.ok && data.choices && data.choices[0]?.message?.content) {
+            return { ok: true, text: data.choices[0].message.content };
           }
           lastError = data.error?.message || res.statusText;
           if (res.status === 401 || res.status === 403) break;
@@ -676,7 +730,7 @@
       return { ok: false, error: lastError };
     }
 
-    async function fetchGemini() {
+    async function fetchGroq() {
       const mem = localStorage.getItem('bn_mem') || '';
       const currTime = new Date().toLocaleString("en-IN", {timeZone: "Asia/Kolkata"});
       
@@ -686,18 +740,26 @@
       }
       if(mem) sysInstruction += ` Remember: ${mem}`;
 
-      const contents = conversationHistory.filter(m => !m.isThinking).map(m => {
-          let parts = [];
-          if (m.text) parts.push({text: m.text});
-          if (m.imgData && m.imgMime) {
-              parts.push({inlineData: {data: m.imgData, mimeType: m.imgMime}});
-          }
-          if(parts.length === 0) parts.push({text: "Hello"});
-          return { role: m.role, parts };
+      const validHistory = conversationHistory.filter(m => !m.isThinking);
+      const hasAnyImage = validHistory.some(m => m.imgData && m.imgMime);
+
+      const messages = [{ role: "system", content: sysInstruction }];
+      validHistory.forEach(m => {
+        const role = m.role === 'model' ? 'assistant' : 'user';
+        if (role === 'user' && m.imgData && m.imgMime) {
+          messages.push({
+            role: 'user',
+            content: [
+              { type: "text", text: m.text || "Describe this image in detail." },
+              { type: "image_url", image_url: { url: `data:${m.imgMime};base64,${m.imgData}` } }
+            ]
+          });
+        } else {
+          messages.push({ role, content: m.text || "Hello" });
+        }
       });
-      
-      const payload = { systemInstruction: {parts: [{text: sysInstruction}]}, contents };
-      const result = await callGeminiModels(payload);
+
+      const result = await callGroqAPI(messages, hasAnyImage);
       return result.ok ? result.text : `⚠️ API Error: ${result.error}`;
     }
 
@@ -716,10 +778,11 @@
         .map(m => `${m.role === 'user' ? 'User' : 'AI'}: ${m.text.slice(0, 150)}`)
         .join('\n');
 
-      const titlePrompt = `Analyze this conversation and generate a very short, clear title (2 to 5 words max) summarizing the main topic. Return ONLY the plain title text, no quotes, no punctuation, no extra words.\n\n${recentContext}`;
-      const payload = { contents: [{ role: 'user', parts: [{ text: titlePrompt }] }] };
+      const titleMessages = [
+        { role: "user", content: `Analyze this conversation and generate a very short, clear title (2 to 5 words max) summarizing the main topic. Return ONLY the plain title text, no quotes, no punctuation, no extra words.\n\n${recentContext}` }
+      ];
 
-      const result = await callGeminiModels(payload);
+      const result = await callGroqAPI(titleMessages, false);
       if (result.ok && result.text) {
         const cleanTitle = result.text.replace(/["'*#`.\n]/g, '').trim().slice(0, 32);
         if (cleanTitle) {
@@ -800,7 +863,7 @@
     async function regenerateLastReply() {
       const aiTempId = 'ai_' + Date.now();
       conversationHistory.push({role:'model', id:aiTempId, isThinking:true, isSimple:false}); renderMessages();
-      const reply = await fetchGemini();
+      const reply = await fetchGroq();
       const idx = conversationHistory.findIndex(m => m.id === aiTempId);
       if(idx > -1) {
         const msg = {role:'model', id:aiTempId, text:reply, reaction: null};
