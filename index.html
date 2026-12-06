@@ -334,11 +334,10 @@
         <input type="range" id="setVolume" min="0" max="1" step="0.1" value="1" />
       </div>
       <div class="set-group">
-        <label>Voice (Neural Sweet & Expressive)</label>
+        <label>Voice</label>
         <select id="setVoice" class="set-select">
-          <option value="hi-IN-SwaraNeural" selected>Swara — Sweet Hindi/Hinglish (Female)</option>
-          <option value="en-IN-NeerjaExpressiveNeural">Neerja — Expressive & Emotional (Female)</option>
-          <option value="hi-IN-MadhurNeural">Madhur — Clear Hindi (Male)</option>
+          <option value="hi-IN-SwaraNeural">Female — Swara (Sweet & Clear)</option>
+          <option value="hi-IN-MadhurNeural">Male — Madhur (Clear & Natural)</option>
         </select>
       </div>
       <div class="set-group">
@@ -444,8 +443,7 @@
     const auth = getAuth(app);
     const db = getFirestore(app);
 
-    const geminiApiKey = "AQ.Ab8RN6Lk9O2FZLbNaexkVuCrB_2pIBZ3z11u8FVONeh_Cyxnzw";
-    // Auto-detect Flask TTS endpoint (works on both port 5000 and Live Server port 5500)
+    const geminiApiKey = "AQ.Ab8RN6JL8NoDrQQTeiAv_4iTrJqRAMuZeSFoj6AQPWd1NXnfPw";
     const TTS_ENDPOINT = window.location.port === '5000' ? '/tts' : 'http://127.0.0.1:5000/tts';
 
     let conversationHistory = [];
@@ -597,6 +595,7 @@
       localStorage.setItem('bn_lang', document.getElementById('setLang').value);
       if(rec) rec.lang = document.getElementById('setLang').value;
       localStorage.setItem('bn_mem', document.getElementById('setMemory').value);
+      stopTTS();
       sModal.classList.remove('active');
     };
 
@@ -812,9 +811,7 @@
       }
     }
 
-    // ==========================================
-    // SWEET NEURAL TTS (Edge TTS via Flask + Browser Fallback)
-    // ==========================================
+    // Voice Synthesis (Male & Female Proper Support)
     let currentTtsAudio = null;
     let currentTtsUrl = null;
     let ttsRequestId = 0;
@@ -828,8 +825,7 @@
 
     function getSelectedVoice() {
       const savedVoice = localStorage.getItem('bn_voice') || "hi-IN-SwaraNeural";
-      const supportedVoices = ['hi-IN-SwaraNeural', 'en-IN-NeerjaExpressiveNeural', 'hi-IN-MadhurNeural'];
-      return supportedVoices.includes(savedVoice) ? savedVoice : 'hi-IN-SwaraNeural';
+      return savedVoice === 'hi-IN-MadhurNeural' ? 'hi-IN-MadhurNeural' : 'hi-IN-SwaraNeural';
     }
 
     function stopTTS() {
@@ -865,17 +861,35 @@
 
       utter.lang = lang;
       utter.volume = Math.max(0, Math.min(1, parseFloat(localStorage.getItem('bn_vol') || '1')));
-      utter.rate = 1.03;
-      utter.pitch = isMale ? 1.0 : 1.08;
 
       const voices = window.speechSynthesis.getVoices();
+      let foundNativeMale = false;
+
       if (voices.length > 0) {
         const langPrefix = lang.split('-')[0].toLowerCase();
         const matchingVoices = voices.filter(v => v.lang.toLowerCase().startsWith(langPrefix));
-        let chosen = matchingVoices.length > 0
-          ? (matchingVoices.find(v => isMale ? /madhur|male|hemant|prabhat/i.test(v.name) : /swara|neerja|female|kalpana|heera/i.test(v.name)) || matchingVoices[0])
-          : (voices.find(v => /hi|en-in/i.test(v.lang)) || voices[0]);
+        let chosen = null;
+
+        if (isMale) {
+          chosen = matchingVoices.find(v => /madhur|hemant|prabhat|ravi|male|david|mark/i.test(v.name))
+                || voices.find(v => /madhur|hemant|prabhat|ravi/i.test(v.name));
+          if (chosen) foundNativeMale = true;
+          else chosen = matchingVoices[0] || voices.find(v => /hi|en-in/i.test(v.lang)) || voices[0];
+        } else {
+          chosen = matchingVoices.find(v => /swara|neerja|kalpana|heera|female|zira/i.test(v.name))
+                || matchingVoices[0]
+                || voices.find(v => /hi|en-in/i.test(v.lang))
+                || voices[0];
+        }
         if (chosen) utter.voice = chosen;
+      }
+
+      if (isMale) {
+        utter.rate = 0.98;
+        utter.pitch = foundNativeMale ? 0.95 : 0.72;
+      } else {
+        utter.rate = 1.04;
+        utter.pitch = 1.1;
       }
 
       isAssistantSpeaking = true;
@@ -896,13 +910,15 @@
       const cleanText = text.replace(/[*#_`~>]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim();
       if(!cleanText) { resumeLiveAfterSpeech(); return; }
 
+      const selectedVoice = getSelectedVoice();
+
       try {
         const response = await fetch(TTS_ENDPOINT, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             text: cleanText,
-            voice: getSelectedVoice(),
+            voice: selectedVoice,
             language: localStorage.getItem('bn_lang') || 'hi-IN'
           })
         });
@@ -919,7 +935,7 @@
         currentTtsAudio.onerror = () => { if(requestId === ttsRequestId) speakWithBrowserTTS(cleanText, requestId); };
         await currentTtsAudio.play();
       } catch(error) {
-        console.warn('Flask Edge TTS unavailable (run python app.py), using browser fallback:', error.message);
+        console.warn('Flask Edge TTS unavailable, using browser fallback:', error.message);
         if(requestId === ttsRequestId && !isGlobalMuted) {
           speakWithBrowserTTS(cleanText, requestId);
         }
